@@ -88,7 +88,7 @@ class Case(unittest.TestCase):
         base = {"TESTERS": "me@example.com", "REPO": self.origin, "BRANCH": "main", "APP_ID": "1", "KEY_ID": "KEY",
                 "ISSUER_ID": "ISS", "MAY_CHANGE": "swift txt", "UPLOAD": f"cat App/A.swift App/B.swift >> {self.box}/upload",
                 "NOTIFY": f"cat >> {self.box}/told"}
-        old = {k: v for k, v in af.C.items() if k in ("MODE", "AGENT", "CHECKER", "TEST")}
+        old = {k: v for k, v in af.C.items() if k in ("MODE", "AGENT", "CHECKER", "TEST", "PICTURES")}
         af.write(af.at("config.env"), "".join(f"{k}={v}\n" for k, v in {**base, **old, **new}.items()))
         af.load()
 
@@ -352,6 +352,231 @@ class Limits(Case):
         self.assertLess(time.time() - start, 10)
 
 
+class Review(Case):
+    """MODE=review: you get pictures, and nothing reaches main unless you merge it."""
+
+    def setUp(self):
+        super().setUp()
+        self.settings(MODE="review", PICTURES="cp App/A.swift \"$AUTOFIX_PICTURES/1 Date.png\"")
+
+    def on_github(self):
+        """The same repository, now at an address that looks like GitHub's, with a stand-in for gh."""
+        there = os.path.join(self.dir, "github.com", "me", "app.git")
+        os.makedirs(os.path.dirname(there))
+        self.origin = shutil.move(self.origin, there)
+        sh(f"git remote set-url origin {self.origin}", self.other)
+        af.write(os.path.join(self.dir, "bin", "gh"), f"""#!/bin/sh
+echo "$@" >> {self.box}/gh
+case "$1 $2" in
+  "repo view") cat {self.box}/visibility 2>/dev/null || echo PRIVATE ;;
+  "pr view") [ -e {self.box}/pr ] && cat {self.box}/pr || exit 1 ;;
+  *) cat > {self.box}/body; echo https://github.com/me/app/pull/1; echo '{{"state": "OPEN", "url": "https://github.com/me/app/pull/1"}}' > {self.box}/pr ;;
+esac
+""", 0o700)
+        path = os.environ["PATH"]
+        self.addCleanup(os.environ.__setitem__, "PATH", path)
+        os.environ["PATH"] = os.path.join(self.dir, "bin") + ":" + path
+        self.settings()
+
+    def github_says(self, *comments, state="OPEN", **more):
+        af.write(os.path.join(self.box, "pr"), json.dumps({"state": state, "url": "https://github.com/me/app/pull/1", "comments": [
+            {"id": str(n), "body": body, "viewerDidAuthor": mine} for n, (body, mine) in enumerate(comments)], **more}))
+
+    def merge(self, how="git merge -q --no-ff -m merged origin/autofix/r1"):
+        sh(f"git fetch -q && git checkout -q main && git pull -q origin main && {how} && git push -q origin main", self.other)
+
+    def test_you_merge_it_and_it_goes_to_testflight(self):
+        self.send()
+        self.look()
+        self.assertEqual(self.look(self.state)["r1"]["status"], "waiting for you")
+        self.assertEqual((self.mark("upload"), self.main_has()), ("", "let a = BUG"))
+        self.merge()
+        Apple.feedback = []  # it waited so long that Apple's list no longer has it
+        self.assertEqual(self.look(self.state)["r1"]["status"], "fixed")
+        self.assertIn("let a = fixed", self.mark("upload"))
+        self.look(self.state)
+        self.assertEqual(self.mark("upload").count("fixed"), 1)
+
+    def test_squashed_with_another_message(self):
+        self.send()
+        self.look()
+        self.merge("git merge -q --squash origin/autofix/r1 && git commit -qm 'my own words' && git push -q origin :autofix/r1")
+        self.assertEqual(self.look(self.state)["r1"]["status"], "fixed")
+
+    def test_merged_together_with_something_that_breaks_it(self):
+        self.send()
+        self.look()
+        self.merge("git merge -q origin/autofix/r1 && echo 'let a = BUG' > App/A.swift && git commit -qam oops")
+        found = self.look(self.state)["r1"]
+        self.assertEqual((found["status"], self.mark("upload")), ("needs you", ""))
+        self.assertIn("does not pass any more", found["note"])
+
+    def test_upload_fails_after_you_merged(self):
+        self.settings(PREPARE=self.script("prepare", "true", "true", "true", "echo error: offline; false", "true"))
+        self.send()
+        self.look()
+        self.merge()
+        Apple.feedback = []
+        found = self.look(self.state)["r1"]
+        self.assertEqual(found["status"], "trying again later")
+        found["again"] = 0
+        self.assertEqual(self.look(self.state)["r1"]["status"], "fixed")
+
+    def test_you_close_it(self):
+        self.send()
+        self.look()
+        sh(f"git --git-dir={self.origin} update-ref -d refs/heads/autofix/r1")
+        self.assertEqual(self.look(self.state)["r1"]["status"], "closed")
+        self.look(self.state)
+        self.assertEqual((self.mark("upload"), self.main_has()), ("", "let a = BUG"))
+
+    def test_you_want_something_changed(self):
+        self.settings(AGENT=self.script("ai", GOOD, f"cat > {self.box}/prompt; cat App/A.swift .autofix/feedback.md > {self.box}/had; "
+                                        "echo '// blue' >> App/A.swift; echo 'Blue date' > .autofix/summary.md"),
+                      CHECKER=f"cat .autofix/feedback.md > {self.box}/checked; echo SHIP")
+        self.send()
+        self.look()
+        af.write(af.at("state.json"), json.dumps(self.state))
+        self.assertEqual(af.main(["again", "make it blue"]), 0)
+        Apple.feedback = []
+        found = self.look(self.state)["r1"]
+        self.assertEqual((found["status"], found["title"]), ("waiting for you", "Blue date"))
+        self.assertIn("SAW YOUR EARLIER FIX", self.mark("prompt"))
+        for part in ("let a = fixed", "the date is wrong", "make it blue"):
+            self.assertIn(part, self.mark("had"))
+        self.assertIn("make it blue", self.mark("checked"))
+        self.assertEqual(sh(f"git --git-dir={self.origin} show autofix/r1:App/A.swift"), "let a = fixed\n// blue")
+        self.assertIn("BUG", self.main_has())
+        self.look(self.state)
+        self.assertEqual(self.mark("ai-n").count("x"), 2)  # said once, done once
+        self.merge()
+        self.assertEqual(self.look(self.state)["r1"]["status"], "fixed")
+
+    def test_a_change_that_does_not_work_leaves_the_fix_you_saw(self):
+        self.send()
+        self.look()
+        for agent in ("echo 'Not in this app.' > .autofix/cannot-fix.md", "true"):
+            self.settings(AGENT=agent)
+            af.write(af.at("again", "r1"), "make it blue")
+            found = self.look(self.state)["r1"]
+            self.assertEqual(found["status"], "waiting for you")
+            self.assertIn("Your change was not made", found["note"])
+        self.assertEqual(sh(f"git --git-dir={self.origin} show autofix/r1:App/A.swift"), "let a = fixed")
+        self.settings(AGENT="exit 1")
+        af.write(af.at("again", "r1"), "make it blue")
+        self.assertEqual(self.look(self.state)["r1"]["status"], "trying again later")
+        self.merge()  # you took it as it was after all
+        self.state["reports"]["r1"]["again"] = 0
+        self.assertEqual(self.look(self.state)["r1"]["status"], "fixed")
+
+    def test_one_lost_fix_does_not_stop_the_others(self):
+        self.send()
+        self.look()
+        shutil.rmtree(af.at("repo.git"))
+        self.state["reports"]["old"] = {"date": "2026", "status": "waiting for you", "note": "branch autofix/old"}
+        self.send("r2")
+        found = self.look(self.state)
+        self.assertEqual([found[x]["status"] for x in ("r1", "r2", "old")], ["waiting for you", "waiting for you", "closed"])
+        self.assertIn("./autofix upload", found["old"]["note"])
+
+    def test_merged_and_deleted_while_it_looks(self):
+        self.send()
+        self.look()
+        real = af.landed
+
+        def late(*a):  # the branch was still there a moment ago
+            af.landed = real
+            self.merge("git merge -q --no-ff -m merged origin/autofix/r1 && git push -q origin :autofix/r1")
+            return real(*a)
+        af.landed = late
+        self.addCleanup(setattr, af, "landed", real)
+        self.assertEqual(self.look(self.state)["r1"]["status"], "fixed")
+
+    def test_changed_after_main_changed_the_same_lines(self):
+        self.settings(AGENT=self.script("ai", GOOD, f"cat > {self.box}/prompt; {GOOD}"))
+        self.send()
+        self.look()
+        sh(self.push_other("echo 'let a = BUG + 1' > App/A.swift"))
+        af.write(af.at("again", "r1"), "make it blue")
+        self.assertEqual(self.look(self.state)["r1"]["status"], "waiting for you")
+        self.assertIn("+let a = fixed", self.mark("prompt"))
+        self.assertEqual(sh(f"git --git-dir={self.origin} show autofix/r1:App/A.swift"), "let a = fixed + 1")
+
+    def test_pictures_on_a_page(self):
+        self.send()
+        found = self.look()["r1"]
+        folder = os.path.dirname(found["page"])
+        self.assertEqual([af.read(os.path.join(folder, "pictures", x, "1 Date.png")) for x in ("before", "after")],
+                         ["let a = BUG\n", "let a = fixed\n"])
+        self.assertIn('<th>Date<td><img src="pictures/before/1%20Date.png"><td><img src="pictures/after/1%20Date.png">', af.read(found["page"]))
+
+    def test_no_pictures_and_why(self):
+        self.settings(PICTURES="", AGENT=f"{GOOD}; echo 'It only stops a <crash>.' > .autofix/no-pictures.md")
+        self.send()
+        self.assertIn("There are no pictures. It only stops a &lt;crash&gt;.", af.read(self.look()["r1"]["page"]))
+        for broken in ("true", "false", "mkdir $AUTOFIX_PICTURES/x.png; ln -s /etc/hosts $AUTOFIX_PICTURES/y.png"):
+            self.settings(PICTURES=broken, AGENT=GOOD)
+            self.send("r" + broken[:4])
+            found = self.look()["r" + broken[:4]]
+            self.assertEqual(found["status"], "waiting for you")
+            self.assertIn("Taking them did not work", af.read(found["page"]))
+
+    def test_a_picture_test_goes_only_into_a_test_file(self):
+        self.settings(PICTURES="")
+        base = af.fetch()
+        for first in ("", "// target: T file: /etc/x.swift", "// target: T file: ../x.swift", "// target: T file: App/none.swift"):
+            with self.assertRaises(af.Refused):
+                af.take_pictures(base, first + "\nimport XCTest\n", os.path.join(self.dir, "to"), os.path.join(self.dir, "log"))
+
+    def test_pull_request_with_pictures(self):
+        self.on_github()
+        self.send()
+        self.assertEqual(self.look()["r1"]["note"], "https://github.com/me/app/pull/1")
+        self.assertIn("pr create --repo me/app --title Fix the date --body-file - --head autofix/r1 --base main", self.mark("gh"))
+        body = self.mark("body")
+        self.assertIn("It was wrong.", body)
+        self.assertIn("/again", body)
+        shown = __import__("re").findall(r"https://github.com/me/app/blob/(\w+)/(\S+)\?raw=true", body)
+        self.assertEqual([sh(f"git --git-dir={self.origin} show {sha}:{name}") for sha, name in shown], ["let a = BUG", "let a = fixed"])
+        self.assertNotIn("png", sh(f"git --git-dir={self.origin} ls-tree -r --name-only autofix/r1"))
+        self.send("r2")  # the pictures of an earlier fix stay where they are
+        self.look(self.state)
+        self.assertEqual(sh(f"git --git-dir={self.origin} rev-list --count autofix/pictures"), "2")
+        sh(f"git --git-dir={self.origin} update-ref -d refs/heads/autofix/pictures")  # you deleted them: they stay gone
+        self.send("r3")
+        self.look(self.state)
+        self.assertEqual(sh(f"git --git-dir={self.origin} rev-list --count autofix/pictures"), "1")
+
+    def test_no_pictures_in_a_public_repository(self):
+        self.on_github()
+        for answer in ("PUBLIC", ""):
+            af.write(os.path.join(self.box, "visibility"), answer)
+            self.send("r" + answer)
+            self.assertEqual(self.look()["r" + answer]["status"], "waiting for you")
+            self.assertIn("./autofix show", self.mark("body"))
+            self.assertNotIn("<img", self.mark("body"))
+        self.assertNotIn("pictures", sh(f"git --git-dir={self.origin} for-each-ref"))
+
+    def test_comments_on_the_pull_request(self):
+        self.on_github()
+        self.send()
+        self.look()
+        self.github_says(("/again make it red", False), ("looks good", True), ("try /again later", True), ("/again", True))
+        self.assertEqual(self.look(self.state)["r1"]["status"], "waiting for you")
+        self.assertNotIn("pr edit", self.mark("gh"))
+        self.settings(AGENT=f"cat .autofix/feedback.md > {self.box}/had; echo '// blue' >> App/A.swift; echo Blue > .autofix/summary.md")
+        self.github_says(("/again make it red", False), ("looks good", True), ("/again make it blue", True))
+        self.assertEqual(self.look(self.state)["r1"]["status"], "waiting for you")
+        self.assertIn("make it blue", self.mark("had"))
+        self.assertNotIn("red", self.mark("had"))
+        self.assertIn("pr edit autofix/r1 --repo me/app --title Blue", self.mark("gh"))
+        self.settings(AGENT="exit 1")  # the same comment does not count twice
+        self.github_says(("/again make it red", False), ("looks good", True), ("/again make it blue", True))
+        self.assertEqual(self.look(self.state)["r1"]["status"], "waiting for you")
+        self.github_says(state="CLOSED")
+        self.assertEqual(self.look(self.state)["r1"]["status"], "closed")
+
+
 class Rest(Case):
     def test_review_mode_leaves_main_alone(self):
         self.settings(MODE="review")
@@ -360,20 +585,6 @@ class Rest(Case):
         self.assertEqual((found["status"], found["note"]), ("waiting for you", "branch autofix/r1"))
         self.assertIn("BUG", self.main_has())
         self.assertEqual(self.mark("upload"), "")
-
-    def test_pull_request_on_github(self):
-        self.origin = shutil.move(self.origin, os.path.join(self.dir, "github.com", "me", "app.git")) if os.makedirs(
-            os.path.join(self.dir, "github.com", "me")) is None else None
-        tool = os.path.join(self.dir, "bin", "gh")
-        af.write(tool, f"#!/bin/sh\necho \"$@\" > {self.box}/gh\ncat > {self.box}/body\necho https://github.com/me/app/pull/1\n", 0o700)
-        path = os.environ["PATH"]
-        self.addCleanup(os.environ.__setitem__, "PATH", path)
-        os.environ["PATH"] = os.path.dirname(tool) + ":" + path
-        self.settings(MODE="review")
-        self.send()
-        self.assertEqual(self.look()["r1"]["note"], "https://github.com/me/app/pull/1")
-        self.assertIn("--repo me/app --head autofix/r1 --base main --title Fix the date", self.mark("gh"))
-        self.assertIn("It was wrong.", self.mark("body"))
 
     def test_dragged_paths(self):
         folder = os.path.join(self.dir, "My Apps (iOS) & 'more'")

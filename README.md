@@ -11,8 +11,11 @@ Send a screenshot of a bug from TestFlight. Get the fix back.
              │                                             │ up to 3 tries
              a second AI run checks the fix  ──────────────┘
              │
- you choose  the fix waits on a branch for you to merge
-             or it goes to your main branch and to TestFlight by itself
+ you         see pictures of your app, before and after
+             │
+             ├─ merge it         it goes to TestFlight
+             ├─ ask for changes  it is made again
+             └─ close it         nothing happens
 ```
 
 It is one file that runs on your Mac. There is no server, no account to make and nothing to install.
@@ -23,6 +26,7 @@ It is one file that runs on your Mac. There is no server, no account to make and
 - An app that is already in TestFlight, with you as an internal tester
 - Its code in git, on any host (GitHub, GitLab, Bitbucket, your own)
 - An AI coding tool that runs in the terminal, such as Claude Code or Codex
+- If your code is on GitHub: its [gh](https://cli.github.com) tool, logged in (`gh auth login`). With it you get a pull request for each fix, with the pictures in it
 
 ## Set it up
 
@@ -46,11 +50,13 @@ cd testflight-autofix
 ./autofix setup
 ```
 
-**4. Practise.** Take any screenshot of a small bug and say what is wrong. Nothing is pushed or uploaded.
+**4. Practise.** Take any screenshot of a small bug and say what is wrong. You get the fix and its pictures. Nothing is pushed or uploaded.
 
 ```
 ./autofix try screenshot.png "The total is wrong when the cart is empty"
 ```
+
+To see that uploading works too, send your app to TestFlight as it is now: `./autofix upload`
 
 **5. Switch it on.**
 
@@ -62,15 +68,28 @@ That's it. On your iPhone, open the TestFlight version of your app and take a sc
 
 > Your Mac has to be on, awake and logged in. If it is asleep, the screenshot waits until it wakes up.
 
+## Say yes or no
+
+A finished fix waits on its own branch until you decide. Nothing reaches your main branch without you.
+
+- **Look.** `./autofix show` opens the pictures on your Mac. If your repository on GitHub is private, the pull request shows them too, so you can decide on your phone.
+- **Yes:** merge it, the way you always do. It is then built and sent to TestFlight.
+- **Almost:** say what to change, and you get new pictures. Use `./autofix again "a bit more space between the lines"`, or on GitHub a comment that starts with `/again`.
+- **No:** close the pull request or delete the branch.
+
+The tool sees by itself that you merged. If you changed the fix and gave it another message, it may not: then run `./autofix upload`.
+
+The pictures are drawn by your app itself, on a simulator, with the code from before and after the fix. Your AI tool writes a small test for that. It needs a unit test target that runs inside your app (Xcode's **Unit Testing Bundle**). Without one you get the fix without pictures.
+
 ## Let it do everything
 
-At first, a finished fix waits on its own branch and you merge it. Once you trust it, open `~/.testflight-autofix/config.env` and change one line:
+Once you trust it, open `~/.testflight-autofix/config.env` and change one line:
 
 ```
 MODE=ship
 ```
 
-Then run `./autofix check` and `./autofix upload`, which sends one build now so you know that part works. From then on, a fix that passes every check goes to your main branch and to TestFlight with nobody in between. Turn on **Automatic Updates** for your app in TestFlight and it installs itself too.
+Then run `./autofix check`. From then on, a fix that passes every check goes to your main branch and to TestFlight with nobody in between. Turn on **Automatic Updates** for your app in TestFlight and it installs itself too.
 
 These builds go to your internal testers only and can never reach the App Store. (If you set your own `UPLOAD`, that is up to your command.)
 
@@ -85,6 +104,7 @@ Every part can be swapped. The settings are in `~/.testflight-autofix/config.env
 | `PREPARE` | nothing (setup fills it in for CocoaPods, npm and Flutter) | `pod install`, `npm ci && cd ios && pod install` |
 | `TEST` | Xcode builds and tests (or only builds, if your app has no tests) | `fastlane test`, `make test` |
 | `UPLOAD` | Xcode signs and uploads | `fastlane beta`, or `true` if your CI uploads every push |
+| `PICTURES` | your AI tool writes a small test that takes them | any command that saves `.png` files in the folder `$AUTOFIX_PICTURES` |
 | `NOTIFY` | a notification on your Mac | `curl -s -d @- https://ntfy.sh/a-long-secret-name` to reach your phone |
 
 A command works if it ends with exit code 0. It runs in a fresh copy of your code. `NOTIFY` gets the message on stdin.
@@ -105,6 +125,8 @@ Used as `CHECKER`, it also has to end its answer with a line that says `SHIP` or
 | | |
 |---|---|
 | `./autofix status` | what it is doing, and how each screenshot went |
+| `./autofix show` | opens the pictures of the fixes that wait for you |
+| `./autofix again "..."` | has a waiting fix made again, with what you want changed |
 | `./autofix check` | tests every part, and says how to repair what is broken |
 | `./autofix stop` | stop watching |
 | `./autofix start` | start again, also after you update this tool with `git pull` |
@@ -129,17 +151,20 @@ Start with `./autofix check`. For one screenshot, `./autofix status` says what h
 
 Read this before you choose `MODE=ship`.
 
+- **Nothing reaches your main branch unless you merge it**, as long as `MODE` is `review`. That is how it starts.
 - **Only people you name can start a fix**, and only if you invited them to TestFlight by email. Everyone else's screenshots are skipped.
 - **The AI tool gets a plain copy of your code**: no git history, no keys, and none of the files in `extra`. `claude` can only read and change files in that copy. `codex` can only change files there and in temporary folders, but it can read other files on your Mac, and a command of your own can do whatever you let it. A fix that holds your Apple key is stopped before it is pushed. If your code has Claude Code hooks in `.claude`, those run too.
 - **A fix cannot touch** the Xcode project, packages, hidden files, scripts or settings. Only the kinds of file in `MAY_CHANGE` go through (setup adds Dart or JavaScript for Flutter and React Native apps).
-- **What is shipped is what was tested.** If your main branch moves in the meantime, the two are tested and checked again together.
+- **What is shipped is what was tested.** If your main branch moves in the meantime, the two are tested together before they go to TestFlight.
+- **In a private repository on GitHub, the pictures go on a branch** called `autofix/pictures`. In a public one they are not uploaded. The tester's own screenshots never are.
+- **Only comments by you count.** Those are the ones from the account that the `gh` tool on your Mac is logged in with.
 - **Your tests run code that an AI wrote, on your Mac, as you.** That is the biggest risk here. To put a wall around it, run this tool in a separate macOS user account.
 - **Your Apple key stays on your Mac**, in a folder only you can open. Your code and the screenshots go to the company behind your AI tool, as they do when you use it by hand.
 - **A checked fix can still be wrong.** Undo one with `git revert`.
 
 ## How well tested is this?
 
-`./test_autofix.py` runs the whole path in about a minute with stand-ins for Apple and the AI tool. Reading feedback was also checked against a real App Store Connect account, and in practice runs Claude Code fixed planted bugs in two apps, one of them a real app with over 1,000 tests. The built-in upload has not yet sent a build to Apple, and a full fix with Codex has not been run yet. If you try one of those, please [say how it went](https://github.com/HopeAdebayo02/testflight-autofix/issues).
+`./test_autofix.py` runs the whole path in about a minute with stand-ins for Apple and the AI tool. Reading feedback was also checked against a real App Store Connect account, and in practice runs Claude Code fixed bugs in two apps, one of them a real app with over 1,000 tests, where it also took the pictures from before and after. The built-in upload has not yet sent a build to Apple, and a full fix with Codex has not been run yet. If you try one of those, please [say how it went](https://github.com/HopeAdebayo02/testflight-autofix/issues).
 
 ## License
 
