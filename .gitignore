@@ -1,0 +1,4 @@
+__pycache__/
+.DS_Store
+*.p8
+config.env
