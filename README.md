@@ -26,7 +26,7 @@ It is one file that runs on your Mac. There is no server, no account to make and
 - An app that is already in TestFlight, with you as an internal tester
 - Its code in git, on any host (GitHub, GitLab, Bitbucket, your own)
 - An AI coding tool that runs in the terminal, such as Claude Code or Codex
-- If your code is on GitHub: its [gh](https://cli.github.com) tool, logged in (`gh auth login`). With it you get a pull request for each fix, with the pictures in it
+- If your code is on GitHub: its [gh](https://cli.github.com) tool, logged in (`gh auth login`). With it you get a pull request for each fix, and in a private repository the pictures are in it
 
 ## Set it up
 
