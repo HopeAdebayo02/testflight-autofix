@@ -75,7 +75,10 @@ A finished fix waits on its own branch until you decide. Nothing reaches your ma
 - **Look.** `./autofix show` opens the pictures on your Mac. If your repository on GitHub is private, the pull request shows them too, so you can decide on your phone.
 - **Yes:** merge it, the way you always do. It is then built and sent to TestFlight.
 - **Almost:** say what to change, and you get new pictures. Use `./autofix again "a bit more space between the lines"`, or on GitHub a comment that starts with `/again`.
+- **Yes, without looking again:** `./autofix ship`, or a comment that starts with `/ship`. Alone, the fix goes to your main branch as it is. With words after it (`/ship but make the title bigger`), that change is made first. It still has to pass every check, and it is not shown to you again.
 - **No:** close the pull request or delete the branch.
+
+When a fix stops and needs you, say how to go on in the same way: `./autofix again "I mean the date at the top"`.
 
 The tool sees by itself that you merged. If you changed the fix and gave it another message, it may not: then run `./autofix upload`.
 

@@ -469,6 +469,107 @@ esac
         self.state["reports"]["r1"]["again"] = 0
         self.assertEqual(self.look(self.state)["r1"]["status"], "fixed")
 
+    def test_ship_puts_it_on_main_as_it_is(self):
+        self.settings(AGENT=self.script("ai", GOOD))
+        self.send()
+        self.look()
+        af.write(af.at("state.json"), json.dumps(self.state))
+        self.assertEqual(af.main(["ship"]), 0)
+        self.assertEqual(self.look(self.state)["r1"]["status"], "fixed")
+        self.assertEqual((self.main_has(), self.mark("ai-n").count("x")), ("let a = fixed", 1))
+        self.assertIn("let a = fixed", self.mark("upload"))
+
+    def test_ship_after_main_moved(self):
+        self.send()
+        self.look()
+        sh("git checkout -q main && git pull -q origin main && echo new > App/New.swift && git add -A && git commit -qm other && git push -q origin main", self.other)
+        af.write(af.at("ship", "r1"), "")
+        self.assertEqual(self.look(self.state)["r1"]["status"], "fixed")
+        self.assertEqual((self.main_has(), self.main_has("App/New.swift")), ("let a = fixed", "new"))
+        main = sh(f"git --git-dir={self.origin} rev-parse main")
+        self.assertEqual(sh(f"git --git-dir={self.origin} rev-parse autofix/r1"), main)  # its pull request counts as merged
+
+    def test_ship_with_a_change(self):
+        self.settings(AGENT=self.script("ai", GOOD, f"cat .autofix/feedback.md > {self.box}/had; echo '// blue' >> App/A.swift; echo Blue > .autofix/summary.md"))
+        self.send()
+        self.look()
+        af.write(af.at("state.json"), json.dumps(self.state))
+        self.assertEqual(af.main(["ship", "make it blue"]), 0)
+        self.assertEqual(self.look(self.state)["r1"]["status"], "fixed")
+        self.assertIn("make it blue", self.mark("had"))
+        self.assertEqual(self.main_has(), "let a = fixed\n// blue")
+
+    def test_ship_does_not_get_past_the_checks(self):
+        self.send()
+        self.look()
+        self.settings(CHECKER="echo FIX")
+        for words in ("", "make it blue"):
+            af.write(af.at("ship", "r1"), words)
+            found = self.look(self.state)["r1"]
+            self.assertEqual((found["status"], self.main_has(), self.mark("upload")), ("waiting for you", "let a = BUG", ""))
+        self.settings(CHECKER="echo SHIP", AGENT="echo '// red' >> App/A.swift; echo Red > .autofix/summary.md")
+        af.write(af.at("again", "r1"), "make it red")  # ship was for that one time
+        self.assertEqual((self.look(self.state)["r1"]["status"], self.main_has()), ("waiting for you", "let a = BUG"))
+
+    def test_ship_changes_nothing_you_did_not_see(self):
+        self.settings(AGENT=self.script("ai", GOOD))
+        self.send()
+        self.look()
+        self.settings(CHECKER=self.script("check", "echo FIX", "echo SHIP"))
+        af.write(af.at("ship", "r1"), "")
+        found = self.look(self.state)["r1"]
+        self.assertEqual((found["status"], self.main_has(), self.mark("ai-n").count("x")), ("waiting for you", "let a = BUG", 1))
+        self.assertIn("It is not on your main branch", found["note"])
+        af.write(af.at("ship", "r1"), "")  # the fix you saw is still there to take
+        self.assertEqual((self.look(self.state)["r1"]["status"], self.main_has()), ("fixed", "let a = fixed"))
+
+    def test_ship_leaves_your_own_work_on_its_branch(self):
+        self.send()
+        self.look()
+        sh("git fetch -q && git checkout -q autofix/r1 && echo '// mine' >> App/A.swift && git commit -qam mine && git push -q origin autofix/r1", self.other)
+        af.write(af.at("ship", "r1"), "")
+        found = self.look(self.state)["r1"]
+        self.assertEqual((found["status"], self.main_has()), ("waiting for you", "let a = BUG"))
+        self.assertIn("has changed since", found["note"])
+        self.assertIn("// mine", sh(f"git --git-dir={self.origin} show autofix/r1:App/A.swift"))
+
+    def test_ship_that_main_does_not_accept(self):
+        self.settings(AGENT=self.script("ai", GOOD, "echo '// blue' >> App/A.swift; echo Blue > .autofix/summary.md"))
+        self.send()
+        self.look()
+        af.write(os.path.join(self.origin, "hooks", "update"), '#!/bin/sh\n[ "$1" != refs/heads/main ]\n', 0o700)
+        af.write(af.at("ship", "r1"), "make it blue")
+        found = self.look(self.state)["r1"]
+        self.assertEqual((found["status"], self.main_has()), ("waiting for you", "let a = BUG"))
+        self.assertIn("did not accept the push", found["note"])
+        self.assertEqual(sh(f"git --git-dir={self.origin} show autofix/r1:App/A.swift"), "let a = fixed")  # still the one you saw
+
+    def test_ship_in_a_comment(self):
+        self.on_github()
+        self.send()
+        self.look()
+        self.github_says(("/ship", False), ("do not /ship this", True), ("/shipping is slow", True), ("ship it", True))
+        self.assertEqual((self.look(self.state)["r1"]["status"], self.main_has()), ("waiting for you", "let a = BUG"))
+        self.settings(AGENT="echo '// blue' >> App/A.swift; echo Blue > .autofix/summary.md")
+        self.github_says(("/ship", True), ("/again make it blue", True))  # the last one counts
+        self.assertEqual((self.look(self.state)["r1"]["status"], self.main_has()), ("waiting for you", "let a = BUG"))
+        self.github_says(("/ship", True), ("/again make it blue", True), ("/ship", True))
+        self.assertEqual((self.look(self.state)["r1"]["status"], self.main_has()), ("fixed", "let a = fixed\n// blue"))
+
+    def test_one_that_needs_you_goes_on(self):
+        self.settings(AGENT="echo 'Which date?' > .autofix/cannot-fix.md")
+        self.send()
+        self.assertEqual(self.look()["r1"]["status"], "needs you")
+        self.assertEqual(self.look(self.state)["r1"]["status"], "needs you")
+        self.settings(AGENT=f"cat .autofix/feedback.md > {self.box}/had; " + GOOD)
+        af.write(af.at("state.json"), json.dumps(self.state))
+        self.assertEqual(af.main(["again", "the one at the top"]), 0)
+        Apple.feedback = []  # Apple's links do not work for ever
+        self.assertEqual(self.look(self.state)["r1"]["status"], "waiting for you")
+        for part in ("the date is wrong", "the one at the top"):
+            self.assertIn(part, self.mark("had"))
+        self.assertTrue(os.path.isdir(af.at("waiting", "r1", "screenshots")))
+
     def test_one_lost_fix_does_not_stop_the_others(self):
         self.send()
         self.look()

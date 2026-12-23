@@ -8,7 +8,9 @@
   ./autofix stop                           stop watching
   ./autofix status                         what it is doing and what it did
   ./autofix show                           pictures of the fixes that wait for you
-  ./autofix again "what to change"         have a waiting fix made again
+  ./autofix again "what to change"         have a fix made again, also one that needs you
+  ./autofix ship                           put a waiting fix on your main branch
+  ./autofix ship "what to change"          the same, after this one change
   ./autofix upload                         send your main branch to TestFlight now
 
 One file, nothing to install: it only needs the Python that comes with Xcode.
@@ -710,8 +712,9 @@ def push_branch(sha, report, logs="", none=""):
 
 HOW_TO_ANSWER = """
 **Merge this and it goes to TestFlight.** To have it changed first, write a comment that
-starts with `/again`, such as `/again a bit more space between the lines`. To drop it,
-close this pull request.
+starts with `/again`, such as `/again a bit more space between the lines`. With `/ship`
+instead, it goes to your main branch without asking you again, once it passes every check.
+To drop it, close this pull request.
 
 """
 
@@ -1031,16 +1034,23 @@ def upload(sha, logs):
 # --- one report, from screenshot to fix --------------------------------------
 
 
-def make_fix(report, logs, practice=False, earlier=""):
+def make_fix(report, logs, practice=False, earlier="", ship=False, as_is=False):
     """Returns the commit of a fix that passed every check, and why there are no pictures of it.
 
-    With MODE=ship it is on your main branch by then. earlier is the fix you want changed.
+    With ship it is on your main branch by then. earlier is the fix you want changed, or
+    with as_is the one that you want on your main branch as it is.
     """
     base = fetch()
     export(base, "fix")
     seen, notes, start = set(), [], ""
-    shows = practice or C["MODE"] == "review"
-    if earlier:
+    shows = practice or not ship
+    branch = "refs/heads/autofix/" + short(report)
+    if ship and earlier and git("ls-remote", "origin", branch, network=True).split()[:1] != [earlier]:
+        raise Stop("Its branch has changed since you got it. If that was you, merge it yourself, the way you always do.")
+    if as_is:
+        base = git("rev-parse", earlier + "^")
+        export(earlier, "fix")
+    elif earlier:
         both = git("merge-tree", "--write-tree", base, earlier, ok=(0, 1))
         if both.code == 0:
             tree = both.out.split()[0]
@@ -1052,18 +1062,22 @@ def make_fix(report, logs, practice=False, earlier=""):
                                   "your fix, which is at the end of this message.") + git("show", "--format=", earlier)[:20000]
     for n in range(1, TRIES + 1):
         lay_out(at("fix"), report, notes)
-        say(f"Try {n} of {TRIES}: the AI tool is working on it")
-        prompt = (FIX_PROMPT + (PICTURES_PROMPT if shows and not C.get("PICTURES") else "") + start
-                  + (AGAIN + notes[-1] + "\n" if notes else ""))
-        done = ask("fix", at("fix"), prompt, os.path.join(logs, f"fix-{n}.txt"))
-        reason = from_ai("cannot-fix.md").strip()
-        if reason:
-            no_key(reason)
-            raise Stop(f"This cannot be fixed in the app's code. {reason[:1500]}")
-        if done.code:
-            raise Later(f"The AI tool stopped early: {last(done)}")
+        ready = as_is and n == 1
+        if ready:
+            write(at("fix", ".autofix", "summary.md"), git("log", "-1", "--format=%B", earlier))
+        else:
+            say(f"Try {n} of {TRIES}: the AI tool is working on it")
+            prompt = (FIX_PROMPT + (PICTURES_PROMPT if shows and not C.get("PICTURES") else "") + start
+                      + (AGAIN + notes[-1] + "\n" if notes else ""))
+            done = ask("fix", at("fix"), prompt, os.path.join(logs, f"fix-{n}.txt"))
+            reason = from_ai("cannot-fix.md").strip()
+            if reason:
+                no_key(reason)
+                raise Stop(f"This cannot be fixed in the app's code. {reason[:1500]}")
+            if done.code:
+                raise Later(f"The AI tool stopped early: {last(done)}")
         try:
-            sha = commit(base, report, seen)
+            sha = earlier if ready else commit(base, report, seen)
             for moves in range(5):
                 say("Building and testing the fix")
                 tested = test(sha, os.path.join(logs, f"test-{n}.txt"))
@@ -1073,14 +1087,17 @@ def make_fix(report, logs, practice=False, earlier=""):
                 if shows:
                     picture_before(base, logs)
                     return sha, none
-                # Git takes this push only if main is still what the fix was tested on.
-                pushed = git("push", "origin", f"{sha}:refs/heads/{C['BRANCH']}", ok=(0, 1, 128))
+                # Git takes this push only if main is still what the fix was tested on. The fix's own branch
+                # goes with it, so that its pull request counts as merged: both, or neither.
+                too = ["--atomic", f"--force-with-lease={branch}:{earlier}", f"{sha}:{branch}"] if earlier else []
+                pushed = git("push", "origin", *too, f"{sha}:refs/heads/{C['BRANCH']}", ok=(0, 1, 128))
                 main = fetch()
                 if git("merge-base", "--is-ancestor", sha, main, ok=(0, 1)).code == 0:
                     return sha, ""
                 if main == base or moves == 4:
                     why = "keeps moving" if main != base else f"did not accept the push ({tail(pushed, 2)})"
-                    raise Stop(f"The fix is ready, but {C['BRANCH']} {why}. It is waiting here: {push_branch(sha, report)}")
+                    where = "" if earlier else f" It is waiting here: {push_branch(sha, report)}"
+                    raise Stop(f"The fix is ready, but {C['BRANCH']} {why}.{where}")
                 say(f"{C['BRANCH']} has moved: testing the fix together with what is new")
                 merged = git("merge-tree", "--write-tree", main, sha, ok=(0, 1))
                 if merged.code:
@@ -1098,6 +1115,8 @@ def make_fix(report, logs, practice=False, earlier=""):
                 export(sha, "fix")
                 write(at("fix", ".autofix", "summary.md"), summary)
         except Refused as e:
+            if as_is:  # you said yes to this fix, not to another one
+                raise Stop(f"It does not pass every check any more. {str(e)[:1500]}")
             say("Not good enough yet: " + str(e).splitlines()[0])
             notes.append(str(e))
     raise Stop(f"No good fix after {TRIES} tries. The last problem: {notes[-1][:1500]}")
@@ -1130,12 +1149,14 @@ def needs_you(entry, title, why):
         note = f"{title} is on {C['BRANCH']} and was sent to Apple. {why}"
     elif title and entry.get("landed"):
         note = f"{title} is on {C['BRANCH']}, but not in TestFlight. {why} To send it again: ./autofix upload"
+    entry.pop("ship", None)  # that was for this one time
     if entry.get("sha") and not entry.get("landed"):  # it was about a change to a fix you have seen
+        what = "Your change was not made" if entry.pop("asked", "") != "ship" else "It is not on your main branch"
         entry.pop("tries", None)
-        entry.update(status="waiting for you", note=f"{entry['link']}  Your change was not made: {note}")
-        return notify("Your change was not made", f"{note}\nThe fix you saw is still here: {entry['link']}")
+        entry.update(status="waiting for you", note=f"{entry['link']}  {what}: {note}")
+        return notify(what, f"{note}\nThe fix you saw is still here: {entry['link']}")
     entry.update(status="needs you", note=note)
-    notify("Fix needs you", note)
+    notify("Fix needs you", note + ("" if entry.get("landed") else '\nTo go on, say what to do: ./autofix again "..."'))
 
 
 def handle(report, entry, save):
@@ -1155,10 +1176,11 @@ def handle(report, entry, save):
             again = bool(sha)  # it was merged before, and only the upload is left
             if not sha:
                 fetch_report(report)
-                sha, none = make_fix(report, logs, earlier=entry.get("sha", ""))
+                ship = C["MODE"] == "ship" or bool(entry.get("ship"))
+                sha, none = make_fix(report, logs, earlier=entry.get("sha", ""), ship=ship, as_is=entry.get("asked") == "ship")
             title = entry.get("title") if again and entry.get("title") else git("log", "-1", "--format=%s", sha)
             entry.update(title=title)
-            if C["MODE"] == "review" and not again:
+            if not again and not ship:
                 wait_for_you(report, entry, sha, title, logs, none)
             else:
                 entry.update(status="merged", landed=sha)
@@ -1178,6 +1200,10 @@ def handle(report, entry, save):
     except Exception as e:  # a bug in this tool must not stop the watcher or repeat for ever
         needs_you(entry, "", f"testflight-autofix itself failed: {type(e).__name__}: {e}")
     finally:
+        if entry["status"] == "needs you" and not entry.get("landed"):  # you can still say what to do
+            entry["report"] = report
+            if os.path.isdir(at("report")) and not os.path.isdir(at("waiting", short(report))):
+                shutil.copytree(at("report"), at("waiting", short(report)))
         save()
 
 
@@ -1190,6 +1216,37 @@ def wait_for_you(report, entry, sha, title, logs, none):
     entry.pop("tries", None)
     entry.update(status="waiting for you", note=link, link=link, sha=sha, report=report, page=shown)
     notify("Fix ready: have a look", f"{title}. {link}\nMerge it and it goes to TestFlight. Pictures on your Mac: ./autofix show")
+
+
+def told(report, words):
+    """Adds what you wrote to the tester's own words, for the AI tool and for the second look."""
+    path = at("waiting", short(report), "feedback.md")
+    quoted = "\n".join("> " + x for x in words[:4000].splitlines())
+    write(path, f"{read(path)}\nAfter seeing how it went, the owner of the app wrote:\n\n{quoted}\n")
+
+
+def spoken(entry, save, said=()):
+    """What you wrote with again or ship, here or on the pull request. True when there is any."""
+    report = entry["report"]
+    files = {x: at(x, short(report)) for x in ("again", "ship")}
+    texts = [x["body"].strip() for x in said] + [f"/{x} {read(p)}" for x, p in files.items() if os.path.exists(p)]
+    if not texts:
+        return False
+    words = "\n".join(filter(None, (re.sub(r"^/(again|ship)\b\s*", "", x).strip() for x in texts)))
+    ship = texts[-1].startswith("/ship")  # the last one counts: /ship and then /again shows it to you first
+    if words:
+        say(f"You want something changed in {entry.get('title') or 'a fix'}")
+        told(report, words)
+    if words or ship:
+        entry.pop("ship", None)
+        entry.pop("tries", None)
+        entry.update(status="new", asked="" if words or not entry.get("sha") else "ship", **({"ship": True} if ship else {}))
+    entry["heard"] = entry.get("heard", []) + [x["id"] for x in said]
+    save()
+    for path in files.values():
+        with contextlib.suppress(OSError):
+            os.remove(path)
+    return bool(words or ship)
 
 
 def answered(entry, save):
@@ -1205,22 +1262,10 @@ def answered(entry, save):
         entry.update(status="merged", landed=sha)
         save()
         return True
-    heard = entry.setdefault("heard", [])
     # Only comments by the account that gh uses: on a public project anyone can write one.
-    said = [x for x in pr.get("comments") or [] if x.get("viewerDidAuthor") and x["id"] not in heard
-            and re.match(r"\s*/again\b", x["body"])]
-    words = [re.sub(r"^\s*/again\b\s*", "", x["body"]) for x in said] + [read(at("again", short(report)))]
-    words = "\n".join(x.strip() for x in words if x.strip())
-    if words:
-        say(f"You want something changed in {entry['title']}")
-        told = at("waiting", short(report), "feedback.md")
-        quoted = "\n".join("> " + x for x in words[:4000].splitlines())
-        write(told, f"{read(told)}\nAfter seeing a fix, the owner of the app wrote:\n\n{quoted}\n")
-        heard += [x["id"] for x in said]
-        entry.update(status="new")
-        save()
-        with contextlib.suppress(OSError):
-            os.remove(at("again", short(report)))
+    said = [x for x in pr.get("comments") or [] if x.get("viewerDidAuthor") and x["id"] not in entry.get("heard", [])
+            and re.match(r"\s*/(again|ship)\b", x["body"])]
+    if spoken(entry, save, said):
         return True
     if pr.get("state") == "CLOSED" or not there:
         entry.update(status="closed", note="You closed it, or its branch is gone. If you did merge it: ./autofix upload")
@@ -1241,7 +1286,9 @@ def look(state, save):
                 entry.update(status="closed", note=f"{entry.get('note', '')}  Once you have merged it: ./autofix upload")
             continue
         try:
-            if answered(entry, save) if waits else entry["status"] in GOING and entry.get("again", 0) <= time.time():
+            stopped = entry["status"] == "needs you" and not entry.get("landed")
+            if (answered(entry, save) if waits else spoken(entry, save) if stopped
+                    else entry["status"] in GOING and entry.get("again", 0) <= time.time()):
                 handle(entry["report"], entry, save)
         except Stop as e:  # one fix must not hold up the others
             entry.update(status="needs you", note=str(e))
@@ -1314,9 +1361,10 @@ def cmd_upload():
     print(sent)
 
 
-def waiting():
+def waiting(stopped=False):
     state, _ = open_state()
-    found = [e for e in state["reports"].values() if e["status"] == "waiting for you" and e.get("report")]
+    found = [e for e in state["reports"].values() if e.get("report") and (
+        e["status"] == "waiting for you" or stopped and e["status"] == "needs you" and not e.get("landed"))]
     if not found:
         raise Stop("No fix is waiting for you. See: ./autofix status")
     return found
@@ -1328,15 +1376,17 @@ def cmd_show():
         run(["/usr/bin/open", e["page"]], limit=60)
 
 
-def cmd_again(args):
-    if len(args) != 1 or not args[0].strip():
-        raise Stop('Use it like this: ./autofix again "a bit more space between the lines"')
-    found = waiting()
+def cmd_again(args, ship=False):
+    words = args[0].strip() if args else ""
+    if len(args) > 1 or not (words or ship):
+        raise Stop(f'Use it like this: ./autofix {"ship" if ship else "again"} "a bit more space between the lines"')
+    found = waiting(stopped=bool(words))
     for n, e in enumerate(found, 1):
-        print(f"  {n}  {e['title']}")
+        print(f"  {n}  {e.get('title') or e['report']['comment'][:60] or 'a screenshot without words'}")
     n = "1" if len(found) == 1 else question("Which one?", options=[str(n) for n in range(1, len(found) + 1)])
-    write(at("again", short(found[int(n) - 1]["report"])), args[0])
-    print("It is made again, and you get new pictures. To follow it: ./autofix status")
+    write(at("ship" if ship else "again", short(found[int(n) - 1]["report"])), words)
+    print(("It goes to your main branch and to TestFlight once it passes every check."
+           if ship else "It is made again, and you get new pictures.") + " To follow it: ./autofix status")
 
 
 def plist():
@@ -1636,9 +1686,9 @@ def main(args):
         elif name == "try":
             load()
             cmd_try(args[1:])
-        elif name == "again":
+        elif name in ("again", "ship"):
             load()
-            cmd_again(args[1:])
+            cmd_again(args[1:], ship=name == "ship")
         elif name in commands and len(args) == 1:
             if name != "stop":
                 load()
