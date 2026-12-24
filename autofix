@@ -142,6 +142,8 @@ the end of a test file the app already has, for the pictures only, like this:
   UIViewController: the real screen that the tester saw, set up the way they saw it.
 - The same file is also built with the code from before your fix, so use nothing that
   your fix adds. There is no account, and maybe no internet: give the screen its data.
+- Give it every environment object that the app gives it (look at where the app starts).
+  SwiftUI stops the whole app when one is missing.
 - Make that data up. Never show a real name, address or message, also not one from the
   tester's screenshot, and read no files outside the app.
 - 1 to 4 pictures with short names, and only of what the fix changes.
@@ -195,7 +197,8 @@ extension XCTestCase {
 OWNER = """
 THE OWNER OF THE APP SAW YOUR EARLIER FIX AND WANTS SOMETHING CHANGED. What they wrote
 is at the end of .autofix/feedback.md. {WHERE} Do what they ask and keep what they did
-not mention. Write every .autofix file again: they get new pictures.
+not mention. If they name a tool to use, use it. If you do not have it, say so right after
+the first line of the summary. Write every .autofix file again: they get new pictures.
 """
 
 AGAIN = """
